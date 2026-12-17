@@ -34,29 +34,85 @@
     fallbackConvId: new URLSearchParams(location.search).get('conversationId') || '',
     timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
     timer: null,
+    reqSeq: 0,
+    activeController: null,
+    inFlight: false,
+    scanning: false,
   };
 
   // ---------- Theme Sync ----------
+  const colorSchemeMql =
+    typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+  let colorProbeCtx = null;
+
+  function parseCssColorRgb(cssColor) {
+    if (!cssColor || cssColor === 'transparent') return null;
+    if (
+      !cssColor.includes('%') &&
+      (cssColor.startsWith('rgb(') || cssColor.startsWith('rgba(') || cssColor.startsWith('color(srgb'))
+    ) {
+      const nums = (cssColor.match(/[\d.]+/g) || []).map(Number);
+      if (nums.length < 3) return null;
+      const scale = cssColor.startsWith('color(') ? 1 : 255;
+      const alpha = nums.length >= 4 ? nums[3] : 1;
+      if (alpha <= 0) return null;
+      return [nums[0] / scale, nums[1] / scale, nums[2] / scale];
+    }
+    try {
+      if (!colorProbeCtx) {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1;
+        canvas.height = 1;
+        colorProbeCtx = canvas.getContext('2d', { willReadFrequently: true });
+      }
+      if (colorProbeCtx) {
+        colorProbeCtx.clearRect(0, 0, 1, 1);
+        colorProbeCtx.fillStyle = '#000000';
+        colorProbeCtx.fillStyle = cssColor;
+        colorProbeCtx.fillRect(0, 0, 1, 1);
+        const [r, g, b, a] = colorProbeCtx.getImageData(0, 0, 1, 1).data;
+        if (a <= 0) return null;
+        return [r / 255, g / 255, b / 255];
+      }
+    } catch {
+      // ignore canvas errors in restricted contexts
+    }
+    const nums = (cssColor.match(/[\d.]+/g) || []).map(Number);
+    if (nums.length < 3) return null;
+    const scale = cssColor.startsWith('color(') ? 1 : 255;
+    return [nums[0] / scale, nums[1] / scale, nums[2] / scale];
+  }
+
   function syncScheme() {
-    const probe = document.createElement('span');
-    probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background, #f7f7f8)';
-    document.documentElement.appendChild(probe);
-    const c = getComputedStyle(probe).color;
-    probe.remove();
-    const nums = (c.match(/[\d.]+/g) || []).map(Number);
-    if (nums.length < 3) return;
-    const scale = c.startsWith('color(') ? 1 : 255;
-    const [r, g, b] = nums.slice(0, 3).map((v) => v / scale);
-    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    const theme = lum < 0.5 ? 'dark' : 'light';
-    if (document.documentElement.dataset.theme !== theme) {
-      document.documentElement.dataset.theme = theme;
+    const root = document.documentElement;
+    const hostBg = getComputedStyle(root).getPropertyValue('--background').trim();
+    let theme = '';
+    if (hostBg) {
+      const probe = document.createElement('span');
+      probe.style.cssText = 'position:absolute;visibility:hidden;color:var(--background)';
+      root.appendChild(probe);
+      const computed = getComputedStyle(probe).color;
+      probe.remove();
+      const rgb = parseCssColorRgb(computed);
+      if (rgb) {
+        const lum = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        theme = lum < 0.5 ? 'dark' : 'light';
+      }
+    }
+    if (!theme) {
+      theme = colorSchemeMql?.matches ? 'dark' : 'light';
+    }
+    if (root.dataset.theme !== theme) {
+      root.dataset.theme = theme;
     }
   }
   syncScheme();
+  if (colorSchemeMql?.addEventListener) {
+    colorSchemeMql.addEventListener('change', syncScheme);
+  }
   new MutationObserver(syncScheme).observe(document.documentElement, {
     attributes: true,
-    attributeFilter: ['style'],
+    attributeFilter: ['style', 'class'],
   });
 
   // ---------- Formatters ----------
@@ -392,28 +448,18 @@
   }
 
   // ---------- Section Renderers ----------
-  function renderToolbar(snap) {
-    const sel = $('scope-select');
-    const scopes = [...(snap.scopes || [{ id: 'all', label: 'All usage', tokens: 0 }])];
-    if (state.scope && state.scope !== 'all' && !scopes.some((s) => s.id === state.scope)) {
-      state.scope = 'all';
-      localStorage.setItem('usage_panel_scope', 'all');
-      if (snap.scope && snap.scope !== 'all') {
-        state.etag = '';
-        queueMicrotask(() => poll(true));
-      }
-    }
+  function setLoading(loading) {
+    const panel = $('panel');
+    if (!panel) return;
+    const active = Boolean(loading);
+    panel.classList.toggle('is-loading', active);
+    panel.setAttribute('aria-busy', String(active));
+  }
 
-    const sig = scopes.map((s) => `${s.id}:${s.label}`).join('|');
-    if (sel.dataset.sig !== sig) {
-      sel.dataset.sig = sig;
-      sel.innerHTML = scopes
-        .map((s) => `<option value="${esc(s.id)}">${esc(s.label)}</option>`)
-        .join('');
-    }
-    if (sel.value !== state.scope) {
-      sel.value = scopes.some((s) => s.id === state.scope) ? state.scope : 'all';
-      if (sel.value !== state.scope) state.scope = sel.value;
+  function syncControlStates() {
+    const sel = $('scope-select');
+    if (sel && sel.value !== state.scope && [...sel.options].some((o) => o.value === state.scope)) {
+      sel.value = state.scope;
     }
 
     document.querySelectorAll('[data-period]').forEach((btn) => {
@@ -428,12 +474,69 @@
       btn.setAttribute('aria-pressed', String(on));
     });
 
-    $('time-tab-btn').textContent = state.period === '24h' ? 'Hour' : 'Day';
+    const timeTabBtn = $('time-tab-btn');
+    if (timeTabBtn) timeTabBtn.textContent = state.period === '24h' ? 'Hour' : 'Day';
     document.querySelectorAll('[data-tab]').forEach((btn) => {
       const on = btn.dataset.tab === state.tab;
       btn.classList.toggle('on', on);
       btn.setAttribute('aria-pressed', String(on));
     });
+
+    document.querySelectorAll('[data-family]').forEach((btn) => {
+      const fid = btn.dataset.family;
+      const isActive = state.family === fid;
+      const isDimmed = Boolean(state.family && state.family !== fid);
+      btn.classList.toggle('active', isActive);
+      btn.classList.toggle('dimmed', isDimmed);
+      btn.setAttribute('aria-pressed', String(isActive));
+    });
+
+    const soloBtn = $('solo-reset-btn');
+    if (soloBtn) {
+      if (state.family) {
+        const fam = (state.data?.families || []).find((f) => f.id === state.family);
+        $('solo-reset-label').textContent = fam ? fam.label : state.family;
+        soloBtn.classList.remove('hidden');
+      } else {
+        soloBtn.classList.add('hidden');
+      }
+    }
+  }
+
+  function renderToolbar(snap) {
+    const sel = $('scope-select');
+    const scopes = [...(snap.scopes || [{ id: 'all', label: 'All usage', tokens: 0 }])];
+    if (
+      !snap.scanning &&
+      state.scope &&
+      state.scope !== 'all' &&
+      !scopes.some((s) => s.id === state.scope)
+    ) {
+      state.scope = 'all';
+      localStorage.setItem('usage_panel_scope', 'all');
+      if (snap.scope && snap.scope !== 'all') {
+        state.etag = '';
+        queueMicrotask(() => poll(true, true));
+      }
+    }
+
+    const sig = scopes.map((s) => `${s.id}:${s.label}`).join('|');
+    if (sel.dataset.sig !== sig) {
+      sel.dataset.sig = sig;
+      sel.innerHTML = scopes
+        .map((s) => `<option value="${esc(s.id)}">${esc(s.label)}</option>`)
+        .join('');
+    }
+    if (sel.value !== state.scope) {
+      if (scopes.some((s) => s.id === state.scope)) {
+        sel.value = state.scope;
+      } else if (!snap.scanning) {
+        sel.value = 'all';
+        state.scope = sel.value;
+      }
+    }
+
+    syncControlStates();
   }
 
   function renderHeroAndFamilies(snap) {
@@ -450,7 +553,7 @@
     $('hero-sub').textContent = parts.join(' · ');
 
     const families = snap.families || [];
-    if (state.family && !families.some((f) => f.id === state.family)) {
+    if (!snap.scanning && state.family && !families.some((f) => f.id === state.family)) {
       state.family = '';
     }
 
@@ -661,13 +764,25 @@
   }
 
   function render(snap) {
+    const hasActivity = (snap.totals?.records || 0) > 0 || (snap.totals?.processedTokens || 0) > 0;
+    if (!hasActivity && snap.scanning && !state.data) {
+      return;
+    }
     state.data = snap;
+    const panel = $('panel');
+    for (const f of snap.families || []) {
+      if (f.colorLight && f.colorDark && f.colorVar?.startsWith('--f-dyn-')) {
+        const val = `light-dark(${f.colorLight}, ${f.colorDark})`;
+        if (panel.style.getPropertyValue(f.colorVar) !== val) {
+          panel.style.setProperty(f.colorVar, val);
+        }
+      }
+    }
     $('loading').classList.add('hidden');
-    $('panel').classList.remove('hidden');
+    panel.classList.remove('hidden');
 
     renderToolbar(snap);
 
-    const hasActivity = (snap.totals?.records || 0) > 0 || (snap.totals?.processedTokens || 0) > 0;
     $('main-content').classList.toggle('hidden', !hasActivity);
     $('empty-window').classList.toggle('hidden', hasActivity);
 
@@ -680,7 +795,22 @@
   }
 
   // ---------- Polling ----------
-  async function poll(force = false) {
+  async function poll(force = false, user = false) {
+    if (!user && state.inFlight) return;
+    if (user) {
+      clearTimeout(state.timer);
+      if (state.activeController) {
+        state.activeController.abort();
+      }
+      syncControlStates();
+      setLoading(true);
+    }
+
+    const seq = ++state.reqSeq;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    state.activeController = controller;
+    state.inFlight = true;
+
     const conv = window.sidecar?.conversationId || state.fallbackConvId || '';
     const qs = new URLSearchParams();
     qs.set('period', state.period);
@@ -688,18 +818,38 @@
     if (state.family) qs.set('family', state.family);
     qs.set('tz', state.timeZone);
     if (conv) qs.set('conversationId', conv);
+    if (user && state.data) qs.set('cached', '1');
     if (!force && state.etag) qs.set('etag', state.etag);
 
     try {
       const f = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : fetch;
-      const res = await f(`/api/usage?${qs.toString()}`, { method: 'GET' });
+      const res = await f(`/api/usage?${qs.toString()}`, {
+        method: 'GET',
+        signal: controller?.signal,
+      });
+      if (seq !== state.reqSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const payload = await res.json();
-      if (payload.unchanged) return;
+      if (seq !== state.reqSeq) return;
+      state.scanning = Boolean(payload.scanning);
+      if (payload.unchanged) {
+        setLoading(state.scanning);
+        return;
+      }
       state.etag = payload.etag || '';
       render(payload);
+      setLoading(state.scanning);
     } catch {
-      // keep existing UI state across transient sidecar reconnects
+      // keep existing UI state across aborted or transient sidecar reconnects
+      if (seq === state.reqSeq) {
+        setLoading(state.scanning);
+      }
+    } finally {
+      if (seq === state.reqSeq) {
+        state.inFlight = false;
+        state.activeController = null;
+        if (user) schedulePoll();
+      }
     }
   }
 
@@ -707,28 +857,32 @@
     clearTimeout(state.timer);
     const delay = document.hidden ? 10000 : POLL_MS;
     state.timer = setTimeout(async () => {
-      await poll(false);
+      await poll(false, false);
       schedulePoll();
     }, delay);
   }
 
   // ---------- Interactions ----------
   $('scope-select').addEventListener('change', (e) => {
-    state.scope = e.target.value || 'all';
+    const nextScope = e.target.value || 'all';
+    if (nextScope === state.scope) return;
+    state.scope = nextScope;
     localStorage.setItem('usage_panel_scope', state.scope);
     state.family = '';
     state.etag = '';
-    poll(true);
+    poll(true, true);
   });
 
   document.addEventListener('click', (e) => {
     const periodBtn = e.target.closest('[data-period]');
     if (periodBtn) {
-      state.period = periodBtn.dataset.period;
+      const nextPeriod = periodBtn.dataset.period;
+      if (nextPeriod === state.period) return;
+      state.period = nextPeriod;
       localStorage.setItem('usage_panel_period', state.period);
       state.hoverIdx = null;
       state.etag = '';
-      poll(true);
+      poll(true, true);
       return;
     }
 
@@ -756,14 +910,15 @@
       const fid = famBtn.dataset.family;
       state.family = state.family === fid ? '' : fid;
       state.etag = '';
-      poll(true);
+      poll(true, true);
       return;
     }
 
     if (e.target.closest('#solo-reset-btn')) {
+      if (!state.family) return;
       state.family = '';
       state.etag = '';
-      poll(true);
+      poll(true, true);
       return;
     }
 

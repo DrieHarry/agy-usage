@@ -10,7 +10,12 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { queryUsage, refreshAntigravityProjects, refreshLiveRatesIfNeeded } from './usage_reader.mjs';
+import {
+  hasCachedProjects,
+  queryUsageAsync,
+  refreshAntigravityProjects,
+  refreshLiveRatesIfNeeded,
+} from './usage_reader.mjs';
 
 const { SidecarApp, Response } = await import('sidecar_sdk').catch(() =>
   import(
@@ -29,6 +34,7 @@ const NO_STORE = { 'Cache-Control': 'no-store' };
 
 const app = new SidecarApp();
 refreshLiveRatesIfNeeded();
+refreshAntigravityProjects();
 
 app.page('/', () => new Response(readFileSync(join(__dirname, 'index.html'), 'utf-8'), {
   contentType: 'text/html; charset=utf-8',
@@ -46,23 +52,28 @@ for (const [route, [file, contentType]] of Object.entries(STATIC)) {
 app.api(
   '/api/usage',
   async (data) => {
-    await refreshAntigravityProjects();
+    const preferCached = data.cached === '1' || data.cached === 'true';
+    const projectsPromise = refreshAntigravityProjects();
+    if (!hasCachedProjects() && !preferCached) {
+      await projectsPromise;
+    }
     refreshLiveRatesIfNeeded();
 
     const currentConversationId =
       (typeof data.conversationId === 'string' && data.conversationId.trim()) ||
       app.config.conversationId ||
       '';
-    const result = queryUsage({
+    const result = await queryUsageAsync({
       period: typeof data.period === 'string' ? data.period : '7d',
       scope: typeof data.scope === 'string' ? data.scope : 'all',
       family: typeof data.family === 'string' ? data.family : '',
       timeZone: typeof data.tz === 'string' ? data.tz : undefined,
       currentConversationId,
+      preferCached,
     });
 
     if (data.etag && data.etag === result.etag) {
-      return { ok: true, unchanged: true, etag: result.etag };
+      return { ok: true, unchanged: true, etag: result.etag, scanning: Boolean(result.scanning) };
     }
     return result;
   },

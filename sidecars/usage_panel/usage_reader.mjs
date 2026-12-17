@@ -11,7 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HOUR_MS = 3600000;
 const DAY_MS = 86400000;
@@ -22,6 +22,15 @@ const LITELLM_RATES_URL =
 const RATES_TTL_MS = 86400000;
 const RATES_RETRY_FLOOR_MS = 60000;
 const PROJECTS_TTL_MS = 30000;
+const INDEX_TTL_MS = 2000;
+const INTERACTIVE_TTL_MS = 15000;
+const ACTIVE_DB_GRACE_MS = 10000;
+const WINDOW_BUFFER_MS = 2 * DAY_MS;
+const YIELD_SLICE_MS = 16;
+const PROGRESS_PUBLISH_MS = 750;
+const SCAN_WAIT_BUDGET_MS = 900;
+const EXTRA_FAMILY_SLOTS = 8;
+const NEON_NAME_RE = /(?:^|[-_/.])gemini-4-neon(?:$|[-_/.])/;
 
 export const MODEL_IDS = {
   246: 'gemini-2.5-pro',
@@ -276,27 +285,154 @@ function pickBestModelName(rawNames) {
   );
 }
 
-export function classifyFamily(model) {
-  const m = String(model || '').toLowerCase();
+function ratesMatch(a, b) {
+  if (!a || !b) return false;
+  const eps = 1e-6;
+  const cwA = a.cwPerM ?? a.inPerM;
+  const cwB = b.cwPerM ?? b.inPerM;
+  return (
+    Math.abs(a.inPerM - b.inPerM) < eps &&
+    Math.abs(a.outPerM - b.outPerM) < eps &&
+    Math.abs(a.crPerM - b.crPerM) < eps &&
+    Math.abs(cwA - cwB) < eps
+  );
+}
+
+function deriveDynamicFamilyBase(modelSlug, rate) {
+  let base = modelSlug;
+  for (let i = 0; i < 4; i++) {
+    const next = base.replace(EFFORT_RE, '').replace(VARIANT_RE, '');
+    if (next === base || !next) break;
+    const nextRate = lookupRate(next);
+    if (!nextRate || !ratesMatch(nextRate, rate)) break;
+    base = next;
+  }
+  return base;
+}
+
+function dynamicFamilyId(baseSlug) {
+  const safe = String(baseSlug || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+  return `model-${safe || 'custom'}`;
+}
+
+const LABEL_ACRONYMS = {
+  ai: 'AI',
+  gpt: 'GPT',
+  llm: 'LLM',
+  oss: 'OSS',
+  vl: 'VL',
+  xhigh: 'XHigh',
+};
+
+function formatModelFamilyLabel(baseSlug) {
+  const parts = String(baseSlug || '')
+    .trim()
+    .split(/[-_/]+/)
+    .filter(Boolean);
+  if (parts.length === 0) return 'Other';
+  return parts
+    .map((part) => {
+      const lower = part.toLowerCase();
+      if (LABEL_ACRONYMS[lower]) return LABEL_ACRONYMS[lower];
+      if (/^\d+(?:\.\d+)?[bm]$/i.test(part)) return part.toUpperCase();
+      if (/^[a-z]\d+$/i.test(part) && lower !== 'o1' && lower !== 'o3' && lower !== 'o4') {
+        return part.toUpperCase();
+      }
+      if (lower.length === 1) return lower.toUpperCase();
+      return lower[0].toUpperCase() + lower.slice(1);
+    })
+    .join(' ');
+}
+
+function hashString(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
+}
+
+function buildAllFamilies(dynamicBases) {
+  const builtinsWithoutOther = FAMILIES.filter((f) => f.id !== 'other');
+  const otherFamily = FAMILIES.find((f) => f.id === 'other');
+  if (!dynamicBases || dynamicBases.size === 0) {
+    return [...FAMILIES];
+  }
+  const sorted = [...dynamicBases.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  const usedSlots = new Set();
+  let overflowIdx = 0;
+  const extras = [];
+  for (const [id, base] of sorted) {
+    let slot = hashString(id) % EXTRA_FAMILY_SLOTS;
+    let found = -1;
+    for (let probe = 0; probe < EXTRA_FAMILY_SLOTS; probe++) {
+      const candidate = (slot + probe) % EXTRA_FAMILY_SLOTS;
+      if (!usedSlots.has(candidate)) {
+        usedSlots.add(candidate);
+        found = candidate;
+        break;
+      }
+    }
+    if (found >= 0) {
+      extras.push({
+        id,
+        label: formatModelFamilyLabel(base),
+        colorVar: `--f-ext-${found}`,
+      });
+    } else {
+      const hue = Math.round(((overflowIdx * 137.508) + 15) % 360);
+      extras.push({
+        id,
+        label: formatModelFamilyLabel(base),
+        colorVar: `--f-dyn-${overflowIdx}`,
+        colorLight: `hsl(${hue} 72% 40%)`,
+        colorDark: `hsl(${hue} 85% 68%)`,
+      });
+      overflowIdx += 1;
+    }
+  }
+  return otherFamily ? [...builtinsWithoutOther, ...extras, otherFamily] : [...builtinsWithoutOther, ...extras];
+}
+
+function classifyModel(model, resolvedRate) {
+  const m = String(model || '').trim().toLowerCase();
+  if (!m) return { id: 'other', base: '' };
+  const rate = resolvedRate === undefined ? lookupRate(m) : resolvedRate;
+  if (!rate) return { id: 'other', base: '' };
+
   if (m.includes('orchestrator-argon') || m.startsWith('gemini-4-argon')) {
-    return 'argon';
+    return { id: 'argon', base: '' };
   }
   if (m.startsWith('gemini-4-carbon') || m.startsWith('gemini-pro-orchestrator')) {
-    return 'carbon';
+    return { id: 'carbon', base: '' };
   }
-  if (m === 'gemini-4-neon') {
-    return 'neon';
+  if (NEON_NAME_RE.test(m)) {
+    const neonRate = lookupRate('gemini-4-neon');
+    if (ratesMatch(rate, neonRate)) {
+      return { id: 'neon', base: '' };
+    }
+    const base = deriveDynamicFamilyBase(m, rate);
+    return { id: dynamicFamilyId(base), base };
   }
   if (m.startsWith('gemini-4-hydrogen')) {
-    return 'hydrogen';
+    return { id: 'hydrogen', base: '' };
   }
   if (m.startsWith('gemini-flash') || /^gemini-.*-flash/.test(m)) {
-    return 'flash';
+    return { id: 'flash', base: '' };
   }
   if (m.startsWith('claude-')) {
-    return 'claude';
+    return { id: 'claude', base: '' };
   }
-  return 'other';
+  const base = deriveDynamicFamilyBase(m, rate);
+  return { id: dynamicFamilyId(base), base };
+}
+
+export function classifyFamily(model, resolvedRate) {
+  return classifyModel(model, resolvedRate).id;
 }
 
 // ---------------------------------------------------------------------------
@@ -570,6 +706,7 @@ function scoreRecordPricing(model, totals) {
       cacheSavingsUsd: 0,
       catCost: { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
       priced: false,
+      rate: null,
     };
   }
   const input = (totals.uncachedInputTokens / 1e6) * rate.inPerM;
@@ -583,6 +720,7 @@ function scoreRecordPricing(model, totals) {
     cacheSavingsUsd,
     catCost: { input, cacheRead, cacheWrite, output },
     priced: true,
+    rate,
   };
 }
 
@@ -629,135 +767,162 @@ function extractMetadataEntry(bytes, isStep) {
   return { model, modelId, timestampMs, usages };
 }
 
-function readConversationDb(dbPath, sessionId, surface, fallbackTimestampMs) {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
+function openReadOnlyDb(dbPath, fp, nowMs = Date.now(), allowImmutable = true) {
+  const canUseImmutable =
+    allowImmutable &&
+    fp &&
+    !fp.walExists &&
+    nowMs - fp.stat.mtimeMs >= ACTIVE_DB_GRACE_MS;
+  if (canUseImmutable) {
+    try {
+      const uri = `${pathToFileURL(dbPath).href}?immutable=1`;
+      return { db: new DatabaseSync(uri, { readOnly: true }), immutable: true };
+    } catch {
+      // Fall through to standard read-only open if URI/immutable is rejected.
+    }
+  }
+  return { db: new DatabaseSync(dbPath, { readOnly: true }), immutable: false };
+}
+
+function readConversationDbRows(db, sessionId, surface, fallbackTimestampMs) {
+  const tableRows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
+  const tables = new Set(tableRows.map((r) => r.name));
+  if (!tables.has('gen_metadata') && !tables.has('steps')) {
+    return { candidates: [], models: new Map() };
+  }
+
+  const generations = [];
+  if (tables.has('gen_metadata')) {
+    for (const row of db.prepare('SELECT idx, data FROM gen_metadata ORDER BY rowid').iterate()) {
+      const bytes = toBytes(row?.data);
+      if (!bytes) continue;
+      try {
+        const entry = extractMetadataEntry(bytes, false);
+        if (entry) generations.push({ idx: Number(row.idx), entry });
+      } catch {
+        // ignore unreadable blob
+      }
+    }
+  }
+
+  let trajectoryTimestampMs = null;
+  if (tables.has('trajectory_metadata_blob')) {
+    for (const row of db.prepare('SELECT data FROM trajectory_metadata_blob').iterate()) {
+      const bytes = toBytes(row?.data);
+      if (!bytes) continue;
+      try {
+        const root = decodeFields(bytes);
+        trajectoryTimestampMs = timestampMsAt(nested(root, 2));
+        if (trajectoryTimestampMs !== null) break;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const steps = [];
+  if (tables.has('steps')) {
+    for (const row of db
+      .prepare('SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx')
+      .iterate()) {
+      const bytes = toBytes(row?.metadata);
+      if (!bytes) continue;
+      try {
+        const entry = extractMetadataEntry(bytes, true);
+        if (entry) steps.push({ idx: Number(row.idx), entry });
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const models = new Map();
+  for (const { entry } of [...generations, ...steps]) {
+    if (entry.modelId > 0 && isConcreteModel(entry.model)) {
+      const prev = models.get(entry.modelId);
+      if (prev === undefined) {
+        models.set(entry.modelId, entry.model);
+      } else if (prev !== null && prev !== entry.model) {
+        models.set(entry.modelId, null);
+      }
+    }
+  }
+
+  const genByIdx = new Map(generations.map((g) => [g.idx, g.entry]));
+  const candidates = [];
+
+  for (const [source, list] of [['step', steps], ['generation', generations]]) {
+    for (let i = 0; i < list.length; i++) {
+      const { idx, entry } = list[i];
+      for (let u = 0; u < entry.usages.length; u++) {
+        const usage = entry.usages[u];
+        const modelId = numAt(usage, 1) || entry.modelId;
+        const genEntry = source === 'step' ? genByIdx.get(idx) : undefined;
+        const matchesId = (meta) => modelId === 0 || meta.modelId === modelId;
+        const model =
+          matchesId(entry) && entry.model
+            ? entry.model
+            : genEntry && matchesId(genEntry)
+              ? genEntry.model
+              : '';
+
+        const outputTokens = Math.max(numAt(usage, 3), numAt(usage, 9) + numAt(usage, 10));
+        const totals = {
+          uncachedInputTokens: numAt(usage, 2),
+          cachedInputTokens: numAt(usage, 5),
+          cacheCreationTokens: numAt(usage, 4),
+          outputTokens,
+          reasoningTokens: Math.min(outputTokens, numAt(usage, 9)),
+        };
+        if (
+          totals.uncachedInputTokens +
+            totals.cachedInputTokens +
+            totals.cacheCreationTokens +
+            totals.outputTokens ===
+          0
+        ) {
+          continue;
+        }
+
+        const keys = [11, 12, 7].flatMap((k) => {
+          const id = textAt(usage, k);
+          return id ? [`${k}:${id}`] : [];
+        });
+
+        candidates.push({
+          sessionId,
+          surface,
+          model,
+          modelId,
+          modelQuality: isConcreteModel(model) ? 4 : model ? 1 : 0,
+          timestampMs: entry.timestampMs ?? trajectoryTimestampMs ?? fallbackTimestampMs,
+          timestampQuality: entry.timestampMs !== null ? 2 : trajectoryTimestampMs !== null ? 1 : 0,
+          totals,
+          keys,
+          dedupeKey: keys[0] ?? `${sessionId}:${source}:${i}:${u}`,
+        });
+      }
+    }
+  }
+
+  return { candidates, models };
+}
+
+function readConversationDb(dbPath, sessionId, surface, fallbackTimestampMs, fp, nowMs) {
+  let opened = openReadOnlyDb(dbPath, fp, nowMs, true);
   try {
-    const tableRows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all();
-    const tables = new Set(tableRows.map((r) => r.name));
-    if (!tables.has('gen_metadata') && !tables.has('steps')) {
-      return { candidates: [], models: new Map() };
-    }
-
-    const generations = [];
-    if (tables.has('gen_metadata')) {
-      const rowIds = db.prepare('SELECT rowid AS rowid FROM gen_metadata ORDER BY rowid').all();
-      const getGen = db.prepare('SELECT idx, data FROM gen_metadata WHERE rowid = ?');
-      for (const { rowid } of rowIds) {
-        const row = getGen.get(rowid);
-        const bytes = toBytes(row?.data);
-        if (!bytes) continue;
-        try {
-          const entry = extractMetadataEntry(bytes, false);
-          if (entry) generations.push({ idx: Number(row.idx), entry });
-        } catch {
-          // ignore unreadable blob
-        }
-      }
-    }
-
-    let trajectoryTimestampMs = null;
-    if (tables.has('trajectory_metadata_blob')) {
-      const tRows = db.prepare('SELECT data FROM trajectory_metadata_blob').all();
-      for (const row of tRows) {
-        const bytes = toBytes(row?.data);
-        if (!bytes) continue;
-        try {
-          const root = decodeFields(bytes);
-          trajectoryTimestampMs = timestampMsAt(nested(root, 2));
-          if (trajectoryTimestampMs !== null) break;
-        } catch {
-          // ignore
-        }
-      }
-    }
-
-    const steps = [];
-    if (tables.has('steps')) {
-      const sRows = db.prepare('SELECT idx, metadata FROM steps WHERE metadata IS NOT NULL ORDER BY idx').all();
-      for (const row of sRows) {
-        const bytes = toBytes(row?.metadata);
-        if (!bytes) continue;
-        try {
-          const entry = extractMetadataEntry(bytes, true);
-          if (entry) steps.push({ idx: Number(row.idx), entry });
-        } catch {
-          // ignore
-        }
-      }
-    }
-
-    const models = new Map();
-    for (const { entry } of [...generations, ...steps]) {
-      if (entry.modelId > 0 && isConcreteModel(entry.model)) {
-        const prev = models.get(entry.modelId);
-        if (prev === undefined) {
-          models.set(entry.modelId, entry.model);
-        } else if (prev !== null && prev !== entry.model) {
-          models.set(entry.modelId, null);
-        }
-      }
-    }
-
-    const genByIdx = new Map(generations.map((g) => [g.idx, g.entry]));
-    const candidates = [];
-
-    for (const [source, list] of [['step', steps], ['generation', generations]]) {
-      for (let i = 0; i < list.length; i++) {
-        const { idx, entry } = list[i];
-        for (let u = 0; u < entry.usages.length; u++) {
-          const usage = entry.usages[u];
-          const modelId = numAt(usage, 1) || entry.modelId;
-          const genEntry = source === 'step' ? genByIdx.get(idx) : undefined;
-          const matchesId = (meta) => modelId === 0 || meta.modelId === modelId;
-          const model =
-            matchesId(entry) && entry.model
-              ? entry.model
-              : genEntry && matchesId(genEntry)
-                ? genEntry.model
-                : '';
-
-          const outputTokens = Math.max(numAt(usage, 3), numAt(usage, 9) + numAt(usage, 10));
-          const totals = {
-            uncachedInputTokens: numAt(usage, 2),
-            cachedInputTokens: numAt(usage, 5),
-            cacheCreationTokens: numAt(usage, 4),
-            outputTokens,
-            reasoningTokens: Math.min(outputTokens, numAt(usage, 9)),
-          };
-          if (
-            totals.uncachedInputTokens +
-              totals.cachedInputTokens +
-              totals.cacheCreationTokens +
-              totals.outputTokens ===
-            0
-          ) {
-            continue;
-          }
-
-          const keys = [11, 12, 7].flatMap((k) => {
-            const id = textAt(usage, k);
-            return id ? [`${k}:${id}`] : [];
-          });
-
-          candidates.push({
-            sessionId,
-            surface,
-            model,
-            modelId,
-            modelQuality: isConcreteModel(model) ? 4 : model ? 1 : 0,
-            timestampMs: entry.timestampMs ?? trajectoryTimestampMs ?? fallbackTimestampMs,
-            timestampQuality: entry.timestampMs !== null ? 2 : trajectoryTimestampMs !== null ? 1 : 0,
-            totals,
-            keys,
-            dedupeKey: keys[0] ?? `${sessionId}:${source}:${i}:${u}`,
-          });
-        }
-      }
-    }
-
-    return { candidates, models };
+    return readConversationDbRows(opened.db, sessionId, surface, fallbackTimestampMs);
+  } catch (err) {
+    if (!opened.immutable) throw err;
+    try {
+      opened.db.close();
+    } catch {}
+    opened = openReadOnlyDb(dbPath, fp, nowMs, false);
+    return readConversationDbRows(opened.db, sessionId, surface, fallbackTimestampMs);
   } finally {
-    db.close();
+    try {
+      opened.db.close();
+    } catch {}
   }
 }
 
@@ -769,8 +934,25 @@ const dbCache = new Map();       // canonicalPath -> { fingerprint, data }
 const summaryCache = new Map();  // summaryDbPath -> { fingerprint, map }
 const realpathCache = new Map(); // fullPath -> canonicalPath
 let projectsCache = { loadedAtMs: 0, sig: '', byId: new Map(), byPath: new Map() };
+let projectsCacheCleanOnDisk = false;
 let projectsInFlight = null;
-let cachedIndex = { signature: '', geminiDir: '', atMs: 0, records: [], sessionsMeta: new Map(), errorCount: 0 };
+let totalDbReads = 0;
+let activeScan = null;
+let cachedIndex = {
+  signature: '',
+  geminiDir: '',
+  atMs: 0,
+  coveredSinceMs: Infinity,
+  records: [],
+  sessionsMeta: new Map(),
+  allFamilies: [...FAMILIES],
+  errorCount: 0,
+  totalFiles: 0,
+};
+
+export function hasCachedProjects() {
+  return projectsCache.byId.size > 0;
+}
 
 function fileFingerprint(filePath) {
   try {
@@ -778,16 +960,25 @@ function fileFingerprint(filePath) {
     if (!st.isFile()) return null;
     const walPath = `${filePath}-wal`;
     let walPart = '-';
-    if (existsSync(walPath)) {
-      try {
-        const wst = statSync(walPath);
+    let walExists = false;
+    let walMtimeMs = 0;
+    try {
+      const wst = statSync(walPath);
+      walExists = true;
+      if (wst.size > 0) {
         walPart = `${wst.size}:${wst.mtimeMs}:${wst.ctimeMs}`;
-      } catch {
+        walMtimeMs = wst.mtimeMs;
+      }
+    } catch (err) {
+      if (err?.code !== 'ENOENT') {
+        walExists = true;
         walPart = '?';
       }
     }
     return {
       stat: st,
+      walExists,
+      walMtimeMs,
       fingerprint: `${st.size}:${st.mtimeMs}:${st.ctimeMs}/${walPart}`,
     };
   } catch {
@@ -868,6 +1059,7 @@ function initProjectsCache(geminiDir = join(homedir(), '.gemini')) {
         byId: built.byId,
         byPath: built.byPath,
       };
+      projectsCacheCleanOnDisk = true;
     }
   } catch {
     // ignore invalid project cache on boot
@@ -911,13 +1103,26 @@ function fallbackProjectsFromDb(geminiDir) {
 
   const found = new Map();
   const dbPath = join(geminiDir, 'antigravity', 'conversation_summaries.db');
-  if (!existsSync(dbPath)) return [];
-  let db;
-  try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
-    const rows = db
+  const fp = fileFingerprint(dbPath);
+  if (!fp) return [];
+  const queryRows = (db) =>
+    db
       .prepare('SELECT project_id, workspace_uris FROM conversation_summaries WHERE project_id IS NOT NULL')
       .all();
+  let opened;
+  try {
+    opened = openReadOnlyDb(dbPath, fp, Date.now(), true);
+    let rows;
+    try {
+      rows = queryRows(opened.db);
+    } catch (err) {
+      if (!opened.immutable) throw err;
+      try {
+        opened.db.close();
+      } catch {}
+      opened = openReadOnlyDb(dbPath, fp, Date.now(), false);
+      rows = queryRows(opened.db);
+    }
     for (const row of rows) {
       const pid = String(row.project_id || '').trim();
       if (!UUID_RE.test(pid)) continue;
@@ -935,7 +1140,7 @@ function fallbackProjectsFromDb(geminiDir) {
     // ignore busy DB
   } finally {
     try {
-      db?.close();
+      opened?.db?.close();
     } catch {}
   }
   return [...found.values()].filter((e) => e.name);
@@ -1005,12 +1210,15 @@ export async function refreshAntigravityProjects(geminiDir = join(homedir(), '.g
           cachedIndex.atMs = 0;
           cachedIndex.signature = '';
         }
-        try {
-          const cachePath = getProjectsCachePath(geminiDir);
-          mkdirSync(dirname(cachePath), { recursive: true });
-          writeFileSync(cachePath, JSON.stringify({ updatedAtMs, projects: built.clean }));
-        } catch {
-          // non-fatal if read-only
+        if (built.sig !== prevSig || !projectsCacheCleanOnDisk) {
+          try {
+            const cachePath = getProjectsCachePath(geminiDir);
+            mkdirSync(dirname(cachePath), { recursive: true });
+            writeFileSync(cachePath, JSON.stringify({ updatedAtMs, projects: built.clean }));
+            projectsCacheCleanOnDisk = true;
+          } catch {
+            // non-fatal if read-only
+          }
         }
         return projectsCache;
       } catch {
@@ -1087,21 +1295,37 @@ function resolveSessionProject(meta, projects) {
 function readSummariesForRoot(rootDir, surface) {
   const dbPath = join(rootDir, 'conversation_summaries.db');
   const fp = fileFingerprint(dbPath);
-  if (!fp) return new Map();
+  if (!fp) return { map: new Map(), fingerprint: '' };
   const cached = summaryCache.get(dbPath);
-  if (cached && cached.fingerprint === fp.fingerprint) return cached.map;
+  if (cached && cached.fingerprint === fp.fingerprint) {
+    return { map: cached.map, fingerprint: fp.fingerprint };
+  }
 
-  const map = new Map();
-  let db;
-  try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
-    const rows = db
+  const queryRows = (db) =>
+    db
       .prepare(
         `SELECT conversation_id, title, workspace_uris, project_id, agent_name,
                 parent_conversation_id, nesting_depth, last_modified_time
          FROM conversation_summaries`
       )
       .all();
+
+  const map = new Map();
+  let opened;
+  let failed = false;
+  try {
+    opened = openReadOnlyDb(dbPath, fp, Date.now(), true);
+    let rows;
+    try {
+      rows = queryRows(opened.db);
+    } catch (err) {
+      if (!opened.immutable) throw err;
+      try {
+        opened.db.close();
+      } catch {}
+      opened = openReadOnlyDb(dbPath, fp, Date.now(), false);
+      rows = queryRows(opened.db);
+    }
     for (const row of rows) {
       const id = String(row.conversation_id || '');
       if (!id) continue;
@@ -1118,112 +1342,37 @@ function readSummariesForRoot(rootDir, surface) {
       });
     }
   } catch {
-    // keep partial map if DB busy
+    failed = true;
   } finally {
     try {
-      db?.close();
+      opened?.db?.close();
     } catch {}
   }
 
+  if (failed && cached) {
+    return { map: cached.map, fingerprint: cached.fingerprint };
+  }
   summaryCache.set(dbPath, { fingerprint: fp.fingerprint, map });
-  return map;
+  return { map, fingerprint: fp.fingerprint };
 }
 
-function loadUsageIndex(geminiDir = join(homedir(), '.gemini')) {
-  const indexNowMs = Date.now();
-  if (
-    cachedIndex.records.length > 0 &&
-    cachedIndex.geminiDir === geminiDir &&
-    indexNowMs - cachedIndex.atMs < 1200
-  ) {
-    return cachedIndex;
-  }
+function requiredSinceMsForPeriod(period, nowMs = Date.now()) {
+  if (period === '24h') return nowMs - DAY_MS - WINDOW_BUFFER_MS;
+  if (period === '30d') return nowMs - 30 * DAY_MS - WINDOW_BUFFER_MS;
+  if (period === '90d') return nowMs - 90 * DAY_MS - WINDOW_BUFFER_MS;
+  return nowMs - 7 * DAY_MS - WINDOW_BUFFER_MS;
+}
 
-  const roots = [
+function getScanRoots(geminiDir) {
+  return [
     { dir: join(geminiDir, 'antigravity'), surface: 'app' },
     { dir: join(geminiDir, 'antigravity-cli'), surface: 'cli' },
     { dir: join(geminiDir, 'antigravity-ide'), surface: 'ide' },
     { dir: join(geminiDir, 'antigravity-backup'), surface: 'backup' },
   ];
+}
 
-  const sessionsMeta = new Map();
-  const visitedDbPaths = new Set();
-  const pending = [];
-  const learnedModels = new Map();
-  let signatureParts = [];
-  let errorCount = 0;
-
-  for (const { dir, surface } of roots) {
-    if (!existsSync(dir)) continue;
-
-    const rootSummaries = readSummariesForRoot(dir, surface);
-    for (const [id, meta] of rootSummaries) {
-      const existing = sessionsMeta.get(id);
-      if (!existing || meta.lastModifiedMs >= existing.lastModifiedMs) {
-        sessionsMeta.set(id, meta);
-      }
-    }
-
-    const convDir = join(dir, 'conversations');
-    if (!existsSync(convDir)) continue;
-    let files;
-    try {
-      files = readdirSync(convDir).filter((f) => f.endsWith('.db')).sort();
-    } catch {
-      errorCount += 1;
-      continue;
-    }
-
-    for (const file of files) {
-      const fullPath = join(convDir, file);
-      let canonical = realpathCache.get(fullPath);
-      if (!canonical) {
-        try {
-          canonical = realpathSync(fullPath);
-        } catch {
-          canonical = fullPath;
-        }
-        realpathCache.set(fullPath, canonical);
-      }
-      if (visitedDbPaths.has(canonical)) continue;
-      visitedDbPaths.add(canonical);
-
-      const fp = fileFingerprint(canonical);
-      if (!fp) continue;
-      signatureParts.push(`${canonical}=${fp.fingerprint}`);
-
-      let cached = dbCache.get(canonical);
-      if (!cached || cached.fingerprint !== fp.fingerprint) {
-        const sessionId = basename(file, '.db');
-        try {
-          const data = readConversationDb(canonical, sessionId, surface, fp.stat.mtimeMs);
-          cached = { fingerprint: fp.fingerprint, data };
-          dbCache.set(canonical, cached);
-        } catch {
-          errorCount += 1;
-          continue;
-        }
-      }
-
-      for (const [id, model] of cached.data.models) {
-        const prev = learnedModels.get(id);
-        if (prev === undefined) {
-          learnedModels.set(id, model);
-        } else if (prev !== null && prev !== model) {
-          learnedModels.set(id, null);
-        }
-      }
-
-      if (cached.data.candidates.length > 0) {
-        pending.push(cached.data.candidates);
-      }
-    }
-  }
-
-  for (const key of dbCache.keys()) {
-    if (!visitedDbPaths.has(key)) dbCache.delete(key);
-  }
-
+function inheritSessionMeta(sessionsMeta) {
   // Inherit projectId, workspaceKeys & rootSessionId along parent chains
   for (const [id, meta] of sessionsMeta) {
     let rootId = id;
@@ -1254,17 +1403,42 @@ function loadUsageIndex(geminiDir = join(homedir(), '.gemini')) {
       meta.workspaceKeys = inheritedWorkspaces;
     }
   }
+}
 
-  // Include active project signature, live rates version & summary fingerprints
-  for (const s of summaryCache.values()) {
-    signatureParts.push(`sum=${s.fingerprint}`);
+function publishIndex({ geminiDir, orderedCanonicals, sessionsMeta, summaryFps, coveredSinceMs, errorCount, totalFiles }) {
+  const signatureParts = [];
+  const pending = [];
+  const learnedModels = new Map();
+
+  for (const canonical of orderedCanonicals) {
+    const cached = dbCache.get(canonical);
+    if (!cached) continue;
+    signatureParts.push(`${canonical}=${cached.fingerprint}`);
+    for (const [id, model] of cached.data.models) {
+      const prev = learnedModels.get(id);
+      if (prev === undefined) {
+        learnedModels.set(id, model);
+      } else if (prev !== null && prev !== model) {
+        learnedModels.set(id, null);
+      }
+    }
+    if (cached.data.candidates.length > 0) {
+      pending.push(cached.data.candidates);
+    }
+  }
+
+  for (const sfp of summaryFps) {
+    signatureParts.push(`sum=${sfp}`);
   }
   signatureParts.push(`proj=${projectsCache.sig}`);
   signatureParts.push(`rates=${liveRatesMeta.version}`);
   const signature = signatureParts.join('|');
 
-  if (cachedIndex.signature === signature && cachedIndex.records.length > 0) {
-    cachedIndex.atMs = indexNowMs;
+  if (cachedIndex.geminiDir === geminiDir && cachedIndex.signature === signature && cachedIndex.signature !== '') {
+    cachedIndex.atMs = Date.now();
+    cachedIndex.coveredSinceMs = coveredSinceMs;
+    cachedIndex.errorCount = errorCount;
+    cachedIndex.totalFiles = totalFiles;
     return cachedIndex;
   }
 
@@ -1361,12 +1535,17 @@ function loadUsageIndex(geminiDir = join(homedir(), '.gemini')) {
   }
 
   const records = [];
+  const dynamicBases = new Map();
   for (let i = 0; i < groups.length; i++) {
     if (groups[i].parent !== i) continue;
     const g = groups[i];
     const meta = sessionsMeta.get(g.sessionId);
     const proj = resolveSessionProject(meta, projectsCache);
     const pricing = scoreRecordPricing(g.model, g.totals);
+    const classified = classifyModel(g.model, pricing.rate);
+    if (classified.base && !dynamicBases.has(classified.id)) {
+      dynamicBases.set(classified.id, classified.base);
+    }
     const processedTokens =
       g.totals.uncachedInputTokens +
       g.totals.cachedInputTokens +
@@ -1381,7 +1560,7 @@ function loadUsageIndex(geminiDir = join(homedir(), '.gemini')) {
       projectLabel: proj.projectLabel,
       workspaceLabel: proj.projectLabel,
       model: g.model,
-      family: classifyFamily(g.model),
+      family: classified.id,
       timestampMs: g.timestampMs,
       totals: g.totals,
       processedTokens,
@@ -1392,8 +1571,410 @@ function loadUsageIndex(geminiDir = join(homedir(), '.gemini')) {
     });
   }
 
-  cachedIndex = { signature, geminiDir, atMs: indexNowMs, records, sessionsMeta, errorCount };
+  cachedIndex = {
+    signature,
+    geminiDir,
+    atMs: Date.now(),
+    coveredSinceMs,
+    records,
+    sessionsMeta,
+    allFamilies: buildAllFamilies(dynamicBases),
+    errorCount,
+    totalFiles,
+  };
   return cachedIndex;
+}
+
+function resolveCanonical(fullPath) {
+  let canonical = realpathCache.get(fullPath);
+  if (!canonical) {
+    try {
+      canonical = realpathSync(fullPath);
+    } catch {
+      canonical = fullPath;
+    }
+    realpathCache.set(fullPath, canonical);
+  }
+  return canonical;
+}
+
+function pruneCaches(visitedDbPaths, visitedFullPaths) {
+  for (const key of dbCache.keys()) {
+    if (!visitedDbPaths.has(key)) dbCache.delete(key);
+  }
+  for (const key of realpathCache.keys()) {
+    if (!visitedFullPaths.has(key)) realpathCache.delete(key);
+  }
+}
+
+function startScan(geminiDir, initialTargetSinceMs) {
+  const scan = {
+    geminiDir,
+    targetSinceMs: initialTargetSinceMs,
+    waiters: [],
+    promise: null,
+  };
+
+  const notifyWaiters = (done) => {
+    const remaining = [];
+    for (const w of scan.waiters) {
+      const covered =
+        !w.requireDone &&
+        cachedIndex.geminiDir === geminiDir &&
+        cachedIndex.atMs > 0 &&
+        cachedIndex.coveredSinceMs <= w.requiredSinceMs;
+      if (done || covered) {
+        w.resolve();
+      } else {
+        remaining.push(w);
+      }
+    }
+    scan.waiters = remaining;
+  };
+
+  scan.promise = (async () => {
+    let sliceStart = performance.now();
+    const maybeYield = async () => {
+      if (performance.now() - sliceStart >= YIELD_SLICE_MS) {
+        await new Promise((r) => setImmediate(r));
+        sliceStart = performance.now();
+      }
+    };
+
+    const roots = getScanRoots(geminiDir);
+    const sessionsMeta = new Map();
+    const summaryFps = [];
+    const visitedDbPaths = new Set();
+    const visitedFullPaths = new Set();
+    const orderedCanonicals = [];
+    const discovered = [];
+    let errorCount = 0;
+
+    for (const { dir, surface } of roots) {
+      if (!existsSync(dir)) continue;
+
+      const { map: rootSummaries, fingerprint: sfp } = readSummariesForRoot(dir, surface);
+      if (sfp) summaryFps.push(`${dir}=${sfp}`);
+      for (const [id, meta] of rootSummaries) {
+        const existing = sessionsMeta.get(id);
+        if (!existing || meta.lastModifiedMs >= existing.lastModifiedMs) {
+          sessionsMeta.set(id, meta);
+        }
+      }
+      await maybeYield();
+
+      const convDir = join(dir, 'conversations');
+      if (!existsSync(convDir)) continue;
+      let files;
+      try {
+        files = readdirSync(convDir).filter((f) => f.endsWith('.db')).sort();
+      } catch {
+        errorCount += 1;
+        continue;
+      }
+
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const fullPath = join(convDir, file);
+        visitedFullPaths.add(fullPath);
+        const canonical = resolveCanonical(fullPath);
+        if (visitedDbPaths.has(canonical)) continue;
+        visitedDbPaths.add(canonical);
+
+        const fp = fileFingerprint(canonical);
+        if (!fp) continue;
+        orderedCanonicals.push(canonical);
+        discovered.push({
+          canonical,
+          sessionId: basename(file, '.db'),
+          surface,
+          fp,
+          latestMtimeMs: Math.max(fp.stat.mtimeMs, fp.walMtimeMs),
+        });
+        if ((i & 63) === 63) await maybeYield();
+      }
+    }
+
+    pruneCaches(visitedDbPaths, visitedFullPaths);
+    inheritSessionMeta(sessionsMeta);
+
+    // Scan newest files first so narrow windows (24h/7d) resolve immediately.
+    discovered.sort((a, b) => b.latestMtimeMs - a.latestMtimeMs);
+    const prevCoveredSinceMs =
+      cachedIndex.geminiDir === geminiDir ? cachedIndex.coveredSinceMs : Infinity;
+
+    let lastPublishMs = Date.now();
+    let didReadSincePublish = false;
+    let scanWatermark = Infinity;
+    let brokeEarly = false;
+
+    for (let i = 0; i < discovered.length; i++) {
+      const item = discovered[i];
+      if (item.latestMtimeMs < scan.targetSinceMs) {
+        brokeEarly = true;
+        break;
+      }
+
+      const cached = dbCache.get(item.canonical);
+      if (!cached || cached.fingerprint !== item.fp.fingerprint) {
+        try {
+          const data = readConversationDb(
+            item.canonical,
+            item.sessionId,
+            item.surface,
+            item.fp.stat.mtimeMs,
+            item.fp,
+            Date.now()
+          );
+          totalDbReads += 1;
+          dbCache.set(item.canonical, { fingerprint: item.fp.fingerprint, data });
+          didReadSincePublish = true;
+        } catch {
+          errorCount += 1;
+        }
+        await maybeYield();
+      }
+
+      scanWatermark = item.latestMtimeMs;
+      const nowMs = Date.now();
+      const nextCovered = Math.min(prevCoveredSinceMs, scanWatermark);
+      const waiterReady = scan.waiters.some((w) => nextCovered <= w.requiredSinceMs);
+      if (
+        (didReadSincePublish && nowMs - lastPublishMs >= PROGRESS_PUBLISH_MS) ||
+        (waiterReady && (didReadSincePublish || nextCovered < cachedIndex.coveredSinceMs))
+      ) {
+        publishIndex({
+          geminiDir,
+          orderedCanonicals,
+          sessionsMeta,
+          summaryFps,
+          coveredSinceMs: nextCovered,
+          errorCount,
+          totalFiles: discovered.length,
+        });
+        notifyWaiters(false);
+        lastPublishMs = Date.now();
+        didReadSincePublish = false;
+      }
+    }
+
+    const finalCoveredSinceMs = brokeEarly
+      ? Math.min(prevCoveredSinceMs, scan.targetSinceMs, scanWatermark)
+      : 0;
+
+    publishIndex({
+      geminiDir,
+      orderedCanonicals,
+      sessionsMeta,
+      summaryFps,
+      coveredSinceMs: finalCoveredSinceMs,
+      errorCount,
+      totalFiles: discovered.length,
+    });
+  })().finally(() => {
+    if (activeScan === scan) activeScan = null;
+    notifyWaiters(true);
+  });
+
+  return scan;
+}
+
+function waitForScan(scan, requiredSinceMs, waitBudgetMs, requireDone = false) {
+  const alreadyCovered =
+    !requireDone &&
+    scan &&
+    cachedIndex.geminiDir === scan.geminiDir &&
+    cachedIndex.atMs > 0 &&
+    cachedIndex.coveredSinceMs <= requiredSinceMs;
+  if (!scan || alreadyCovered) return Promise.resolve();
+  if (!(waitBudgetMs > 0)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      const idx = scan.waiters.indexOf(waiter);
+      if (idx >= 0) scan.waiters.splice(idx, 1);
+      resolve();
+    };
+    const waiter = { requiredSinceMs, requireDone, resolve: finish };
+    scan.waiters.push(waiter);
+    if (Number.isFinite(waitBudgetMs)) {
+      timer = setTimeout(finish, waitBudgetMs);
+      timer.unref?.();
+    }
+  });
+}
+
+function emptyIndexSnapshot(geminiDir) {
+  return {
+    signature: '',
+    geminiDir,
+    atMs: 0,
+    coveredSinceMs: Infinity,
+    records: [],
+    sessionsMeta: new Map(),
+    allFamilies: [...FAMILIES],
+    errorCount: 0,
+    totalFiles: 0,
+  };
+}
+
+async function ensureUsageIndex({
+  geminiDir = join(homedir(), '.gemini'),
+  requiredSinceMs = 0,
+  preferCached = false,
+  maxAgeMs,
+  waitBudgetMs = SCAN_WAIT_BUDGET_MS,
+} = {}) {
+  const now = Date.now();
+  const ttl = typeof maxAgeMs === 'number' ? maxAgeMs : preferCached ? INTERACTIVE_TTL_MS : INDEX_TTL_MS;
+
+  if (
+    activeScan &&
+    activeScan.geminiDir === geminiDir &&
+    preferCached &&
+    requiredSinceMs > activeScan.targetSinceMs
+  ) {
+    activeScan.targetSinceMs = requiredSinceMs;
+  }
+
+  const isSameDir = cachedIndex.geminiDir === geminiDir && cachedIndex.atMs > 0;
+  const coversWindow = isSameDir && cachedIndex.coveredSinceMs <= requiredSinceMs;
+  if (coversWindow && now - cachedIndex.atMs < ttl) {
+    return { index: cachedIndex, scanning: false };
+  }
+
+  if (activeScan && activeScan.geminiDir !== geminiDir) {
+    await activeScan.promise;
+  }
+
+  if (!activeScan) {
+    activeScan = startScan(geminiDir, requiredSinceMs);
+  } else if (requiredSinceMs < activeScan.targetSinceMs) {
+    activeScan.targetSinceMs = requiredSinceMs;
+  }
+
+  const scanRef = activeScan;
+  if (coversWindow && preferCached) {
+    return { index: cachedIndex, scanning: false };
+  }
+
+  const requireDone = !preferCached && (coversWindow || cachedIndex.atMs === 0);
+  await waitForScan(scanRef, requiredSinceMs, waitBudgetMs, requireDone);
+  const snap = cachedIndex.geminiDir === geminiDir ? cachedIndex : emptyIndexSnapshot(geminiDir);
+  const stillScanning = activeScan === scanRef && snap.coveredSinceMs > requiredSinceMs;
+  return { index: snap, scanning: stillScanning };
+}
+
+function loadUsageIndexSync(
+  geminiDir = join(homedir(), '.gemini'),
+  { requiredSinceMs = 0, maxAgeMs } = {}
+) {
+  const now = Date.now();
+  const ttl = typeof maxAgeMs === 'number' ? maxAgeMs : INDEX_TTL_MS;
+  if (
+    cachedIndex.geminiDir === geminiDir &&
+    cachedIndex.atMs > 0 &&
+    cachedIndex.coveredSinceMs <= requiredSinceMs &&
+    now - cachedIndex.atMs < ttl
+  ) {
+    return cachedIndex;
+  }
+
+  const roots = getScanRoots(geminiDir);
+  const sessionsMeta = new Map();
+  const summaryFps = [];
+  const visitedDbPaths = new Set();
+  const visitedFullPaths = new Set();
+  const orderedCanonicals = [];
+  const discovered = [];
+  let errorCount = 0;
+
+  for (const { dir, surface } of roots) {
+    if (!existsSync(dir)) continue;
+
+    const { map: rootSummaries, fingerprint: sfp } = readSummariesForRoot(dir, surface);
+    if (sfp) summaryFps.push(`${dir}=${sfp}`);
+    for (const [id, meta] of rootSummaries) {
+      const existing = sessionsMeta.get(id);
+      if (!existing || meta.lastModifiedMs >= existing.lastModifiedMs) {
+        sessionsMeta.set(id, meta);
+      }
+    }
+
+    const convDir = join(dir, 'conversations');
+    if (!existsSync(convDir)) continue;
+    let files;
+    try {
+      files = readdirSync(convDir).filter((f) => f.endsWith('.db')).sort();
+    } catch {
+      errorCount += 1;
+      continue;
+    }
+
+    for (const file of files) {
+      const fullPath = join(convDir, file);
+      visitedFullPaths.add(fullPath);
+      const canonical = resolveCanonical(fullPath);
+      if (visitedDbPaths.has(canonical)) continue;
+      visitedDbPaths.add(canonical);
+
+      const fp = fileFingerprint(canonical);
+      if (!fp) continue;
+      orderedCanonicals.push(canonical);
+      discovered.push({
+        canonical,
+        sessionId: basename(file, '.db'),
+        surface,
+        fp,
+        latestMtimeMs: Math.max(fp.stat.mtimeMs, fp.walMtimeMs),
+      });
+    }
+  }
+
+  pruneCaches(visitedDbPaths, visitedFullPaths);
+  inheritSessionMeta(sessionsMeta);
+
+  discovered.sort((a, b) => b.latestMtimeMs - a.latestMtimeMs);
+  const prevCoveredSinceMs =
+    cachedIndex.geminiDir === geminiDir ? cachedIndex.coveredSinceMs : Infinity;
+  let brokeEarly = false;
+  for (const item of discovered) {
+    if (item.latestMtimeMs < requiredSinceMs) {
+      brokeEarly = true;
+      break;
+    }
+    const cached = dbCache.get(item.canonical);
+    if (!cached || cached.fingerprint !== item.fp.fingerprint) {
+      try {
+        const data = readConversationDb(
+          item.canonical,
+          item.sessionId,
+          item.surface,
+          item.fp.stat.mtimeMs,
+          item.fp,
+          Date.now()
+        );
+        totalDbReads += 1;
+        dbCache.set(item.canonical, { fingerprint: item.fp.fingerprint, data });
+      } catch {
+        errorCount += 1;
+      }
+    }
+  }
+
+  return publishIndex({
+    geminiDir,
+    orderedCanonicals,
+    sessionsMeta,
+    summaryFps,
+    coveredSinceMs: brokeEarly ? Math.min(prevCoveredSinceMs, requiredSinceMs) : 0,
+    errorCount,
+    totalFiles: discovered.length,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -1546,17 +2127,17 @@ function addRecordToAgg(agg, rec) {
   else agg.rootSessions.add(rec.sessionId);
 }
 
-export function queryUsage(options = {}) {
+function aggregateUsage(index, options = {}, scanning = false) {
   const period = ['24h', '7d', '30d', '90d'].includes(options.period) ? options.period : '7d';
   const scope = typeof options.scope === 'string' && options.scope.trim() ? options.scope.trim() : 'all';
+  const allFamilies = index.allFamilies || FAMILIES;
   const familyFilter =
-    typeof options.family === 'string' && FAMILIES.some((f) => f.id === options.family)
+    typeof options.family === 'string' && allFamilies.some((f) => f.id === options.family)
       ? options.family
       : '';
   const currentConversationId =
     typeof options.currentConversationId === 'string' ? options.currentConversationId.trim() : '';
 
-  const index = loadUsageIndex(options.geminiDir);
   const dayFmt = makeDayFormatter(options.timeZone);
   const nowMs = Date.now();
   const isHourly = period === '24h';
@@ -1615,6 +2196,8 @@ export function queryUsage(options = {}) {
     }
   }
 
+  const minDayMs = !isHourly && slots.length > 0 ? slots[0].ts - DAY_MS : 0;
+  const maxDayMs = !isHourly && slots.length > 0 ? slots[slots.length - 1].ts + 2 * DAY_MS : Infinity;
   const windowRecords = [];
   for (const rec of index.records) {
     if (isHourly) {
@@ -1624,6 +2207,7 @@ export function queryUsage(options = {}) {
       if (!slotByKey.has(key)) continue;
       windowRecords.push({ rec, slotKey: key });
     } else {
+      if (rec.timestampMs < minDayMs || rec.timestampMs >= maxDayMs) continue;
       const dayKey = dayFmt.formatDay(rec.timestampMs);
       if (dayKey < sinceDay || dayKey > untilDay || !slotByKey.has(dayKey)) continue;
       windowRecords.push({ rec, slotKey: dayKey });
@@ -1715,11 +2299,12 @@ export function queryUsage(options = {}) {
   // 4. Compute all-family summary for hero family rows (before solo filter)
   const familyTotalsMap = new Map();
   const scopedAllAgg = emptyAgg();
-  for (const f of FAMILIES) {
+  for (const f of allFamilies) {
     familyTotalsMap.set(f.id, {
       id: f.id,
       label: f.label,
       colorVar: f.colorVar,
+      ...(f.colorLight ? { colorLight: f.colorLight, colorDark: f.colorDark } : {}),
       processedTokens: 0,
       costUsd: 0,
       sessions: new Set(),
@@ -1741,6 +2326,7 @@ export function queryUsage(options = {}) {
       id: f.id,
       label: f.label,
       colorVar: f.colorVar,
+      ...(f.colorLight ? { colorLight: f.colorLight, colorDark: f.colorDark } : {}),
       processedTokens: f.processedTokens,
       costUsd: roundUsd(f.costUsd),
       sessions: f.sessions.size,
@@ -1820,7 +2406,7 @@ export function queryUsage(options = {}) {
   }
 
   const activeSeriesIds = familyFilter ? [familyFilter] : families.map((f) => f.id);
-  const seriesMeta = FAMILIES.filter((f) => activeSeriesIds.includes(f.id));
+  const seriesMeta = allFamilies.filter((f) => activeSeriesIds.includes(f.id));
 
   const timeline = slots.map((slot) => {
     const familyValues = {};
@@ -1931,11 +2517,13 @@ export function queryUsage(options = {}) {
     totalAgg.sessions.size,
     roundUsd(totalAgg.costUsd),
     liveRatesMeta.version,
+    scanning ? '1' : '0',
     scopes.map((s) => `${s.id}:${s.label}`).join(','),
   ].join('|');
 
   return {
     ok: true,
+    scanning: Boolean(scanning),
     etag,
     period,
     resolution: isHourly ? 'hour' : 'day',
@@ -1982,7 +2570,30 @@ export function queryUsage(options = {}) {
     },
     diagnostics: {
       scannedFiles: dbCache.size,
+      totalFiles: index.totalFiles ?? dbCache.size,
+      cacheReads: totalDbReads,
       errors: index.errorCount,
     },
   };
+}
+
+export function queryUsage(options = {}) {
+  const period = ['24h', '7d', '30d', '90d'].includes(options.period) ? options.period : '7d';
+  const index = loadUsageIndexSync(options.geminiDir, {
+    requiredSinceMs: requiredSinceMsForPeriod(period),
+    maxAgeMs: options.maxAgeMs,
+  });
+  return aggregateUsage(index, { ...options, period }, false);
+}
+
+export async function queryUsageAsync(options = {}) {
+  const period = ['24h', '7d', '30d', '90d'].includes(options.period) ? options.period : '7d';
+  const { index, scanning } = await ensureUsageIndex({
+    geminiDir: options.geminiDir,
+    requiredSinceMs: requiredSinceMsForPeriod(period),
+    preferCached: Boolean(options.preferCached),
+    maxAgeMs: options.maxAgeMs,
+    waitBudgetMs: options.waitBudgetMs,
+  });
+  return aggregateUsage(index, { ...options, period }, scanning);
 }
