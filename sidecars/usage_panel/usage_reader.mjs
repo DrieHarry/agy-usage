@@ -10,7 +10,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const HOUR_MS = 3600000;
 const DAY_MS = 86400000;
@@ -88,6 +89,7 @@ export const MODEL_IDS = {
 export const FAMILIES = [
   { id: 'carbon', label: 'Gemini 4 Carbon', colorVar: '--f-carbon' },
   { id: 'argon', label: 'Gemini 4 Argon', colorVar: '--f-argon' },
+  { id: 'neon', label: 'Gemini 4 Neon', colorVar: '--f-neon' },
   { id: 'hydrogen', label: 'Gemini 4 Hydrogen', colorVar: '--f-hydrogen' },
   { id: 'flash', label: 'Gemini Flash', colorVar: '--f-flash' },
   { id: 'claude', label: 'Claude', colorVar: '--f-claude' },
@@ -100,6 +102,7 @@ export const RATE_TABLE = {
   'gemini-pro-orchestrator': { inPerM: 4, outPerM: 20, crPerM: 0.2, cwPerM: 4 },
   'gemini-pro-orchestrator-argon': { inPerM: 4, outPerM: 20, crPerM: 0.2, cwPerM: 4 },
   'gemini-4-argon': { inPerM: 4, outPerM: 20, crPerM: 0.2, cwPerM: 4 },
+  'gemini-4-neon': { inPerM: 3, outPerM: 15, crPerM: 0.15, cwPerM: 3 },
   'gemini-4-hydrogen': { inPerM: 1.5, outPerM: 7.5, crPerM: 0.075, cwPerM: 1.5 },
   'gemini-3.8-flash': { inPerM: 1.5, outPerM: 7.5, crPerM: 0.15, cwPerM: 1.5 },
   'gemini-flash-worker-agy': { inPerM: 1.5, outPerM: 7.5, crPerM: 0.15, cwPerM: 1.5 },
@@ -280,6 +283,9 @@ export function classifyFamily(model) {
   }
   if (m.startsWith('gemini-4-carbon') || m.startsWith('gemini-pro-orchestrator')) {
     return 'carbon';
+  }
+  if (m === 'gemini-4-neon') {
+    return 'neon';
   }
   if (m.startsWith('gemini-4-hydrogen')) {
     return 'hydrogen';
@@ -793,12 +799,19 @@ function getProjectsCachePath(geminiDir = join(homedir(), '.gemini')) {
   return join(geminiDir, 'antigravity', 'plugin_data', 'usage', 'projects-cache.json');
 }
 
+function normalizePathKey(fsPath) {
+  const trimmed = String(fsPath || '').trim();
+  if (!trimmed) return '';
+  const resolved = resolve(trimmed);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
 function fileUriToResolvedPath(uri) {
   let fsPath = String(uri || '').trim();
   if (!fsPath) return '';
   if (fsPath.startsWith('file://')) {
     try {
-      fsPath = decodeURIComponent(new URL(fsPath).pathname);
+      fsPath = fileURLToPath(fsPath);
     } catch {
       fsPath = fsPath.slice(7);
     }
@@ -812,12 +825,13 @@ function buildProjectsState(items) {
   const clean = [];
   for (const item of items) {
     if (!item || !item.id || !item.name) continue;
-    const folderPaths = [...new Set((item.folderPaths || []).map((p) => resolve(p)).filter(Boolean))];
+    const folderPaths = [...new Set((item.folderPaths || []).filter(Boolean).map((p) => resolve(p)))];
     const entry = { id: String(item.id), name: String(item.name).trim(), folderPaths };
     if (!entry.name) continue;
     byId.set(entry.id, entry);
     for (const fp of folderPaths) {
-      byPath.set(fp, entry);
+      const key = normalizePathKey(fp);
+      if (key) byPath.set(key, entry);
     }
     clean.push(entry);
   }
@@ -871,7 +885,8 @@ function fallbackProjectsFromDb(geminiDir) {
       if (raw && typeof raw.projects === 'object' && raw.projects !== null) {
         for (const [fsPath, name] of Object.entries(raw.projects)) {
           if (typeof fsPath === 'string' && typeof name === 'string' && name.trim()) {
-            legacyNames.set(resolve(fsPath), name.trim());
+            const key = normalizePathKey(fsPath);
+            if (key) legacyNames.set(key, name.trim());
           }
         }
       }
@@ -896,7 +911,8 @@ function fallbackProjectsFromDb(geminiDir) {
       const entry = found.get(pid) || { id: pid, name: '', folderPaths: [] };
       for (const p of paths) {
         if (!entry.folderPaths.includes(p)) entry.folderPaths.push(p);
-        if (!entry.name && legacyNames.has(p)) entry.name = legacyNames.get(p);
+        const key = normalizePathKey(p);
+        if (!entry.name && key && legacyNames.has(key)) entry.name = legacyNames.get(key);
       }
       if (!entry.name && paths[0]) entry.name = basename(paths[0]) || paths[0];
       found.set(pid, entry);
@@ -1038,10 +1054,13 @@ function resolveSessionProject(meta, projects) {
     if (hit) return { projectKey: hit.id, projectLabel: hit.name };
   }
   for (const wsPath of meta.workspaceKeys || []) {
-    const exact = projects.byPath.get(wsPath);
+    const wsKey = normalizePathKey(wsPath);
+    if (!wsKey) continue;
+    const exact = projects.byPath.get(wsKey);
     if (exact) return { projectKey: exact.id, projectLabel: exact.name };
-    for (const [projPath, entry] of projects.byPath) {
-      if (wsPath.startsWith(`${projPath}/`)) {
+    for (const [projKey, entry] of projects.byPath) {
+      const prefix = projKey.endsWith(sep) ? projKey : `${projKey}${sep}`;
+      if (wsKey.startsWith(prefix)) {
         return { projectKey: entry.id, projectLabel: entry.name };
       }
     }

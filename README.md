@@ -2,12 +2,14 @@
 
 Track processed tokens, standard API-equivalent costs, prompt cache savings, and per-project or per-model breakdowns inside a native Antigravity sidecar panel.
 
+> Forked from [ahmetdotsh/agy-usage](https://github.com/ahmetdotsh/agy-usage).
+
 ![Usage panel preview](assets/preview.png)
 
 ## Install
 
 ```bash
-agy plugin install https://github.com/ahmetdotsh/agy-usage
+agy plugin install https://github.com/DrieHarry/agy-usage
 ```
 
 ## Features
