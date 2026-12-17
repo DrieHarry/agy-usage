@@ -825,7 +825,11 @@ function buildProjectsState(items) {
   const clean = [];
   for (const item of items) {
     if (!item || !item.id || !item.name) continue;
-    const folderPaths = [...new Set((item.folderPaths || []).filter(Boolean).map((p) => resolve(p)))];
+    const folderPaths = [
+      ...new Set(
+        (item.folderPaths || []).filter((p) => typeof p === 'string' && p.trim()).map((p) => resolve(p))
+      ),
+    ];
     const entry = { id: String(item.id), name: String(item.name).trim(), folderPaths };
     if (!entry.name) continue;
     byId.set(entry.id, entry);
@@ -846,6 +850,16 @@ function initProjectsCache(geminiDir = join(homedir(), '.gemini')) {
     if (!existsSync(cachePath)) return;
     const raw = JSON.parse(readFileSync(cachePath, 'utf8'));
     if (!Array.isArray(raw?.projects)) return;
+    if (
+      process.platform === 'win32' &&
+      raw.projects.some(
+        (p) =>
+          Array.isArray(p?.folderPaths) &&
+          p.folderPaths.some((fp) => typeof fp === 'string' && /^[a-z]:\\[a-z]:\\/i.test(fp))
+      )
+    ) {
+      return;
+    }
     const built = buildProjectsState(raw.projects);
     if (built.byId.size > 0) {
       projectsCache = {
@@ -1058,12 +1072,14 @@ function resolveSessionProject(meta, projects) {
     if (!wsKey) continue;
     const exact = projects.byPath.get(wsKey);
     if (exact) return { projectKey: exact.id, projectLabel: exact.name };
+    let best = null;
     for (const [projKey, entry] of projects.byPath) {
       const prefix = projKey.endsWith(sep) ? projKey : `${projKey}${sep}`;
-      if (wsKey.startsWith(prefix)) {
-        return { projectKey: entry.id, projectLabel: entry.name };
+      if (wsKey.startsWith(prefix) && (!best || prefix.length > best.len)) {
+        best = { len: prefix.length, entry };
       }
     }
+    if (best) return { projectKey: best.entry.id, projectLabel: best.entry.name };
   }
   return { projectKey: 'none', projectLabel: '' };
 }
